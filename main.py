@@ -338,6 +338,23 @@ def get_hours(user_id):
 
 
 # ---- tickets ----
+def _migrate_tickets():
+    conn = _db()
+    try:
+        conn.execute("ALTER TABLE tickets ADD COLUMN shift TEXT")
+        conn.commit()
+    except Exception:
+        pass
+    conn.close()
+
+
+def set_ticket_shift(channel_id, shift):
+    conn = _db()
+    conn.execute("UPDATE tickets SET shift = ? WHERE channel_id = ?", (shift, channel_id))
+    conn.commit()
+    conn.close()
+
+
 def add_ticket(channel_id, user_id, level=None):
     conn = _db()
     conn.execute(
@@ -677,18 +694,28 @@ EXPERIENCED_QUESTIONS = (
 
 
 class TicketFlowView(View):
+    """Perzistentan view — radi i posle restarta bota i bez vremenskog ograničenja."""
+
     def __init__(self):
-        super().__init__(timeout=1800)
-        self.shift = None
-        self.level = None
-        self._shift_select = Select(
-            placeholder="Izaberi smenu", options=SHIFT_OPTIONS
+        super().__init__(timeout=None)
+        shift_select = Select(
+            placeholder="1) Izaberi smenu",
+            options=SHIFT_OPTIONS,
+            custom_id="lv_ticket_shift",
         )
-        self._shift_select.callback = self.on_shift
-        self.add_item(self._shift_select)
+        shift_select.callback = self.on_shift
+        self.add_item(shift_select)
+
+        level_select = Select(
+            placeholder="2) Izaberi nivo iskustva",
+            options=LEVEL_OPTIONS,
+            custom_id="lv_ticket_level",
+        )
+        level_select.callback = self.on_level
+        self.add_item(level_select)
 
     async def on_error(self, interaction, error, item):
-        print("[TICKET VIEW] error:", repr(error))
+        print("[TICKET VIEW] error:", repr(error), flush=True)
         try:
             if interaction.response.is_done():
                 await interaction.followup.send(f"❌ Greška: {error}", ephemeral=True)
@@ -698,77 +725,90 @@ class TicketFlowView(View):
             pass
 
     async def on_shift(self, interaction: discord.Interaction):
-        self.shift = self._shift_select.values[0]
-        hours = SHIFT_SCHEDULE.get(self.shift, "")
-        self.clear_items()
-        self._level_select = Select(
-            placeholder="Izaberi nivo iskustva", options=LEVEL_OPTIONS
-        )
-        self._level_select.callback = self.on_level
-        self.add_item(self._level_select)
-        await interaction.response.edit_message(
-            content=(
-                f"✅ Smena: **{SHIFT_LABELS.get(self.shift, self.shift)}**\n"
-                f"🕐 Satnica: **{hours}**\n\n"
-                f"Sada izaberi nivo iskustva:"
-            ),
-            view=self,
-        )
-        role_id = SHIFT_ROLE_MAP.get(self.shift)
+        await interaction.response.defer(ephemeral=True)
+        shift = interaction.data.get("values", [None])[0]
+        if not shift:
+            return await interaction.followup.send("❌ Nisam dobio izbor smene.", ephemeral=True)
+        hours = SHIFT_SCHEDULE.get(shift, "")
+        try:
+            set_ticket_shift(interaction.channel.id, shift)
+        except Exception as e:
+            print("[TICKET] upis smene fail:", e, flush=True)
+
+        role_id = SHIFT_ROLE_MAP.get(shift)
         role = interaction.guild.get_role(role_id) if role_id else None
         if role:
             try:
-                await safe_add_roles(interaction.user, [role], reason=f"ticket smena {self.shift}")
+                await safe_add_roles(interaction.user, [role], reason=f"ticket smena {shift}")
             except Exception as e:
-                print("[TICKET] shift role add fail:", e)
+                print("[TICKET] shift role add fail:", e, flush=True)
+
+        await interaction.followup.send(
+            f"✅ Smena: **{SHIFT_LABELS.get(shift, shift)}**\n"
+            f"🕐 Satnica: **{hours}**\n\n"
+            f"Sada izaberi nivo iskustva iz drugog menija.",
+            ephemeral=True,
+        )
 
     async def on_level(self, interaction: discord.Interaction):
-        self.level = self._level_select.values[0]
-        self._level_select.disabled = True
-        await interaction.response.edit_message(
-            content=(
-                f"✅ Smena: **{SHIFT_LABELS.get(self.shift, self.shift)}** "
-                f"({SHIFT_SCHEDULE.get(self.shift, '')})\n"
-                f"✅ Nivo: **{self.level.upper()}**\n\n"
-                f"Ticket se premešta…"
-            ),
-            view=self,
-        )
-        exp_id = EXPERIENCED_ROLE_ID if self.level == "experienced" else INEXPERIENCED_ROLE_ID
+        await interaction.response.defer(ephemeral=True)
+        level = interaction.data.get("values", [None])[0]
+        if level not in ("experienced", "inexperienced"):
+            return await interaction.followup.send("❌ Nisam dobio nivo iskustva.", ephemeral=True)
+
+        ticket = get_ticket(interaction.channel.id) or {}
+        shift = ticket.get("shift")
+        if not shift:
+            return await interaction.followup.send(
+                "❌ Prvo izaberi smenu iz prvog menija.", ephemeral=True
+            )
+
+        exp_id = EXPERIENCED_ROLE_ID if level == "experienced" else INEXPERIENCED_ROLE_ID
         exp_role = interaction.guild.get_role(exp_id) if exp_id else None
         if exp_role:
             try:
-                await safe_add_roles(interaction.user, [exp_role], reason=f"ticket nivo {self.level}")
+                await safe_add_roles(interaction.user, [exp_role], reason=f"ticket nivo {level}")
             except Exception as e:
-                print("[TICKET] level role add fail:", e)
+                print("[TICKET] level role add fail:", e, flush=True)
+
         target_id = (
-            INEXPERIENCED_CATEGORY_ID
-            if self.level == "inexperienced"
-            else EXPERIENCED_CATEGORY_ID
+            INEXPERIENCED_CATEGORY_ID if level == "inexperienced" else EXPERIENCED_CATEGORY_ID
         )
         target = interaction.guild.get_channel(target_id) if target_id else None
         try:
             if target and interaction.channel:
                 await interaction.channel.edit(
-                    name=f"ticket-{self.level}-{interaction.user.name}",
+                    name=f"ticket-{level}-{interaction.user.name}",
                     category=target,
                     reason=f"Routing by {interaction.user}",
                 )
-            await interaction.followup.send(
-                f"✅ Ticket premešten u kategoriju **{target.name if target else 'nepoznatu'}**."
+        except Exception as e:
+            print("[TICKET] routing fail:", e, flush=True)
+
+        set_ticket_level(interaction.channel.id, level)
+
+        await interaction.followup.send(
+            f"✅ Smena: **{SHIFT_LABELS.get(shift, shift)}** ({SHIFT_SCHEDULE.get(shift, '')})\n"
+            f"✅ Nivo: **{level.upper()}**\n"
+            f"📂 Kategorija: **{target.name if target else 'nepoznata'}**",
+            ephemeral=True,
+        )
+
+        try:
+            await interaction.channel.send(
+                f"{interaction.user.mention} — smena **{SHIFT_LABELS.get(shift, shift)}**, "
+                f"nivo **{level.upper()}**."
             )
         except Exception as e:
-            print("[TICKET] routing fail:", e)
+            print("[TICKET] potvrda u kanalu fail:", e, flush=True)
 
-        set_ticket_level(interaction.channel.id, self.level)
-
-        if self.level == "experienced":
+        if level == "experienced":
             try:
                 await interaction.channel.send(
                     f"{interaction.user.mention}\n\n{EXPERIENCED_QUESTIONS}"
                 )
             except Exception as e:
-                print("[TICKET] experienced questions fail:", e)
+                print("[TICKET] experienced questions fail:", e, flush=True)
 
 
 async def create_onboarding_ticket(guild, member):
@@ -1343,6 +1383,11 @@ async def start_http_server():
 async def on_ready():
     try:
         init_db()
+        _migrate_tickets()
+        if not getattr(bot, "_lv_views_added", False):
+            bot.add_view(TicketFlowView())
+            bot._lv_views_added = True
+            print("✅ Perzistentni ticket view registrovan", flush=True)
         if GUILD_OBJ:
             cmds = await tree.sync(guild=GUILD_OBJ)
             print(f"synced {len(cmds)} slash komandi na server {GUILD_ID}")
