@@ -281,6 +281,45 @@ def get_check_answer(message_id):
     return dict(row) if row else None
 
 
+# ---- regular check: neodgovorena pitanja → kick posle CHECK_KICK_AFTER ----
+CHECK_KICK_ON = True
+CHECK_KICK_AFTER = 3  # uzastopno neodgovorenih "kako ide obuka" pitanja → kick
+
+
+def _check_miss_get(channel_id):
+    conn = _db()
+    conn.execute("CREATE TABLE IF NOT EXISTS check_misses (channel_id INTEGER PRIMARY KEY, misses INTEGER DEFAULT 0, "
+                 "last_q_id INTEGER, last_ans_id INTEGER)")
+    row = conn.execute("SELECT * FROM check_misses WHERE channel_id = ?", (channel_id,)).fetchone()
+    conn.close()
+    return dict(row) if row else None
+
+
+def _check_miss_set(channel_id, misses, last_q_id, last_ans_id):
+    conn = _db()
+    conn.execute("INSERT OR REPLACE INTO check_misses (channel_id, misses, last_q_id, last_ans_id) VALUES (?,?,?,?)",
+                 (channel_id, misses, last_q_id, last_ans_id))
+    conn.commit()
+    conn.close()
+
+
+async def _check_prev_answered(ch, owner_id, rec):
+    """Prethodno pitanje odgovoreno ako je vlasnik tiketa pisao posle njega ili je support kliknuo ✅."""
+    if not rec or not rec.get("last_q_id"):
+        return True
+    ca = get_check_answer(rec["last_ans_id"]) if rec.get("last_ans_id") else None
+    if ca and ca.get("done"):
+        return True
+    try:
+        async for m in ch.history(after=discord.Object(id=rec["last_q_id"]), limit=200):
+            if m.author.id == owner_id:
+                return True
+    except Exception as e:
+        print("[CHECK] history fail:", e)
+        return True  # u sumnji ne kažnjavaj
+    return False
+
+
 def mark_check_answer_done(message_id):
     conn = _db()
     conn.execute(
@@ -1212,11 +1251,32 @@ async def regular_check(now):
         for ch in cat.channels:
             if isinstance(ch, discord.TextChannel):
                 try:
-                    await ch.send(REGULAR_CHECK_TEXT.format(role_id=role_id))
+                    t = get_ticket(ch.id)
+                    owner_id = t["user_id"] if t else None
+                    rec = _check_miss_get(ch.id)
+                    misses = (rec or {}).get("misses", 0) or 0
+                    if owner_id:
+                        misses = 0 if await _check_prev_answered(ch, owner_id, rec) else misses + 1
+                    if CHECK_KICK_ON and owner_id and misses >= CHECK_KICK_AFTER:
+                        member = ch.guild.get_member(owner_id)
+                        if member and not member.bot and not is_support(member):
+                            try:
+                                await ch.send(f"⛔ <@{owner_id}> nije odgovorio/la na {misses} uzastopna pitanja o toku obuke — uklonjen/a sa servera.")
+                                await member.kick(reason=f"Regular check: {misses} neodgovorena pitanja")
+                                print(f"[CHECK] KICK {owner_id} (#{ch.name}, {misses} propusta)", flush=True)
+                            except Exception as e:
+                                print(f"[CHECK] kick fail {owner_id}: {e}", flush=True)
+                        _check_miss_set(ch.id, 0, None, None)
+                        continue
+                    q = await ch.send(REGULAR_CHECK_TEXT.format(role_id=role_id))
+                    if owner_id and misses == CHECK_KICK_AFTER - 1:
+                        await ch.send(f"⚠️ <@{owner_id}> nisi odgovorio/la na prethodna {misses} pitanja. "
+                                      f"Ako ne odgovoriš ni na ovo, bićeš uklonjen/a sa servera.")
                     await asyncio.sleep(SLEEP_BETWEEN_CALLS)
                     ans = await ch.send(CHECK_ANSWER_TEXT)
                     await ans.add_reaction("✅")
                     add_check_answer(ans.id, ch.id)
+                    _check_miss_set(ch.id, misses, q.id, ans.id)
                     sent += 1
                     await asyncio.sleep(SLEEP_BETWEEN_CALLS)
                 except Exception as e:
